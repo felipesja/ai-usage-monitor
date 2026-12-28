@@ -11,7 +11,13 @@ const REARM_MARGIN = 5;
 // Highest threshold already announced per meter (a high-water mark).
 const firedLevels = new Map();
 
-const ACCENT = { Claude: "var(--claude)", Codex: "var(--openai)", Cursor: "var(--cursor)", Grok: "var(--grok)" };
+const ACCENT = {
+  Claude: "var(--claude)",
+  Codex: "var(--openai)",
+  Cursor: "var(--cursor)",
+  Grok: "var(--grok)",
+  Antigravity: "var(--antigravity)",
+};
 
 function resetRemaining(value) {
   if (!value) return "";
@@ -94,7 +100,7 @@ async function loadAlertThresholds() {
 function isUnconfigured(provider) {
   if (!provider.error || provider.meters?.length) return false;
   if (provider.name === "Cursor") return provider.error.startsWith("set it up with");
-  if (provider.name === "Grok") {
+  if (provider.name === "Grok" || provider.name === "Antigravity") {
     return provider.error.includes("no local session found");
   }
   // Registered Codex profiles (account is the profile dir, not "ChatGPT")
@@ -156,9 +162,10 @@ function render(providers) {
       const remaining = resetRemaining(meter.reset_at);
       // No reset_at = window not open yet (the 5h session only starts on the
       // first request). Render the row dimmed instead of "0% idle".
-      const idle = !remaining && !meter.percent;
+      const spend = meter.used != null && meter.limit == null;
+      const idle = !spend && !remaining && !meter.percent;
       row.className = idle ? "meter idle" : "meter";
-      const color = idle ? "var(--dim)" : meterColor(meter.percent, provider.name);
+      const color = idle ? "var(--dim)" : spend ? ACCENT[provider.name] : meterColor(meter.percent, provider.name);
 
       const label = document.createElement("span");
       label.className = "label";
@@ -173,7 +180,7 @@ function render(providers) {
       const pct = document.createElement("span");
       pct.className = "pct";
       if (!idle) pct.style.color = color;
-      pct.textContent = meter.percent == null ? "--" : `${Math.round(meter.percent)}%`;
+      pct.textContent = spend ? meter.used : meter.percent == null ? "--" : `${Math.round(meter.percent)}%`;
 
       const reset = document.createElement("span");
       reset.className = "reset";
@@ -186,7 +193,8 @@ function render(providers) {
       fill.style.background = color;
       bar.appendChild(fill);
 
-      row.append(label, pct, reset, bar);
+      if (spend) row.append(label, pct);
+      else row.append(label, pct, reset, bar);
       box.appendChild(row);
     }
     for (const detail of provider.details || []) {
@@ -294,7 +302,13 @@ async function renderAccounts() {
   const root = document.getElementById("accounts");
   root.replaceChildren();
 
-  let detection = { claude: [], cursor: { configured: false, method: null, email: null }, codex: { present: false, email: null } };
+  let detection = {
+    claude: [],
+    cursor: { configured: false, method: null, email: null },
+    codex: { present: false, email: null },
+    grok: { hidden: false },
+    antigravity: { show_third_party: false },
+  };
   try {
     detection = JSON.parse(await invoke("detect_accounts"));
   } catch (error) {
@@ -457,27 +471,29 @@ async function renderAccounts() {
   }
   root.appendChild(codex);
 
-  // Grok, like Codex: auto-detected from the CLI session. Remove shells
-  // out to `grok logout` (or drops auth.json if the binary is missing).
+  // Grok, like Codex: auto-detected from the CLI session or local API-spend
+  // logs. Remove logs out of the CLI (if signed in) and hides Grok until
+  // restored.
   const grok = document.createElement("div");
   grok.className = "acct-section";
   grok.appendChild(acctSpan("acct-title provider-name Grok", "Grok"));
   const grokProvider = lastProviders.find((p) => p.name === "Grok");
-  const grokDetected = Boolean(grokProvider);
-  const grokHint = acctSpan(
-    "acct-hint",
-    grokProvider && !grokProvider.error
-      ? `auto-detected · ${grokProvider.email || grokProvider.plan || "logged in"}`
-      : "auto-detected via the Grok CLI — none found",
-  );
+  const grokDetected = Boolean(grokProvider && !isUnconfigured(grokProvider));
+  const grokHidden = Boolean(detection.grok?.hidden);
   if (grokDetected) {
+    const grokHint = acctSpan(
+      "acct-hint",
+      !grokProvider.error
+        ? `auto-detected · ${grokProvider.email || grokProvider.plan || "logged in"}`
+        : `auto-detected · ${grokProvider.error}`,
+    );
     const remove = acctSpan("acct-act rm", "✕ remove");
     remove.addEventListener("click", async () => {
       remove.classList.add("disabled");
-      remove.textContent = "logging out…";
+      remove.textContent = "removing…";
       try {
         await invoke("remove_grok_account");
-        setAccountsMsg("logged out of the Grok CLI", "ok");
+        setAccountsMsg("Grok removed", "ok");
         await refresh();
         renderAccounts();
       } catch (error) {
@@ -487,10 +503,64 @@ async function renderAccounts() {
       }
     });
     grok.appendChild(acctRow(grokHint, remove));
+  } else if (grokHidden) {
+    const restore = acctSpan("acct-act add", "+ restore");
+    restore.addEventListener("click", async () => {
+      restore.classList.add("disabled");
+      restore.textContent = "restoring…";
+      try {
+        await invoke("restore_grok_account");
+        setAccountsMsg("Grok restored", "ok");
+        await refresh();
+        renderAccounts();
+      } catch (error) {
+        setAccountsMsg(String(error), "err");
+        restore.classList.remove("disabled");
+        restore.textContent = "+ restore";
+      }
+    });
+    grok.appendChild(acctRow(acctSpan("acct-hint", "hidden in widget"), restore));
   } else {
-    grok.appendChild(grokHint);
+    grok.appendChild(acctSpan("acct-hint", "auto-detected via the Grok CLI — none found"));
   }
   root.appendChild(grok);
+
+  // Antigravity: auto-detected from the Antigravity CLI (`agy`) OS keyring.
+  const antigravity = document.createElement("div");
+  antigravity.className = "acct-section";
+  antigravity.appendChild(acctSpan("acct-title provider-name Antigravity", "Antigravity"));
+  const agProvider = lastProviders.find((p) => p.name === "Antigravity");
+  const agHint = acctSpan(
+    "acct-hint",
+    agProvider && !agProvider.error
+      ? `auto-detected · ${agProvider.email || agProvider.plan || "logged in"}`
+      : "auto-detected via the Antigravity CLI — none found",
+  );
+  antigravity.appendChild(agHint);
+  const showThirdParty = Boolean(detection.antigravity?.show_third_party);
+  const toggle3p = acctSpan(
+    showThirdParty ? "acct-act add" : "acct-act rm",
+    showThirdParty ? "on" : "off",
+  );
+  toggle3p.addEventListener("click", async () => {
+    toggle3p.classList.add("disabled");
+    try {
+      await invoke("set_antigravity_third_party", { enabled: !showThirdParty });
+      setAccountsMsg(
+        !showThirdParty
+          ? "showing Antigravity Claude/GPT limits"
+          : "hiding Antigravity Claude/GPT limits",
+        "ok",
+      );
+      await refresh();
+      renderAccounts();
+    } catch (error) {
+      setAccountsMsg(String(error), "err");
+      toggle3p.classList.remove("disabled");
+    }
+  });
+  antigravity.appendChild(acctRow(acctSpan("who", "Claude/GPT limits"), toggle3p));
+  root.appendChild(antigravity);
 
   // Cursor: no local credential to detect; manual key/cookie entry.
   const cursor = document.createElement("div");
@@ -628,3 +698,9 @@ document.getElementById("status").title = `auto-refresh every ${INTERVAL_MS / 10
 loadAlertThresholds();
 refresh();
 setInterval(refresh, INTERVAL_MS);
+// Hidden WebViews may suspend timers. Fetch current data when returning
+// from the tray; refresh() shares any collection already in flight.
+window.addEventListener("focus", refresh);
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") refresh();
+});

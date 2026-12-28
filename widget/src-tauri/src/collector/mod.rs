@@ -3,6 +3,7 @@
 //! `error` filled in; it never propagates. Serialization mirrors the Python
 //! `asdict` so the frontend (`src/main.js`) consumes it unchanged.
 
+pub mod antigravity;
 pub mod config;
 pub mod claude;
 pub mod codex;
@@ -98,6 +99,7 @@ pub fn collect_all() -> Vec<Provider> {
             .collect();
         let cursor = scope.spawn(cursor::collect);
         let grok = scope.spawn(grok::collect);
+        let antigravity = scope.spawn(antigravity::collect);
         // Two Codex app-servers at once time out or steal each other's auth.
         let mut codex_providers = Vec::new();
         for (account, home) in &codex_targets {
@@ -110,6 +112,7 @@ pub fn collect_all() -> Vec<Provider> {
         providers.extend(codex_providers);
         providers.push(cursor.join().expect("Cursor collector thread panicked"));
         providers.push(grok.join().expect("Grok collector thread panicked"));
+        providers.push(antigravity.join().expect("Antigravity collector thread panicked"));
     });
 
     codex::sync_live_profiles();

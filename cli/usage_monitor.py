@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Terminal dashboard for Claude, Codex, Cursor, and Grok subscription usage."""
+"""Terminal dashboard for Claude, Codex, Cursor, Grok, and Antigravity subscription usage."""
 
 from __future__ import annotations
 
@@ -66,6 +66,15 @@ GROK_SETTINGS_URL = "https://cli-chat-proxy.grok.com/v1/settings"
 GROK_TOKEN_URL = "https://auth.x.ai/oauth2/token"
 # Refresh the Grok CLI token when under this many seconds remain, matching Claude.
 GROK_REFRESH_BUFFER = 120
+ANTIGRAVITY_LOAD_CODE_ASSIST_URL = "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist"
+ANTIGRAVITY_QUOTA_SUMMARY_URL = "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary"
+ANTIGRAVITY_AVAILABLE_MODELS_URL = "https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels"
+ANTIGRAVITY_TOKEN_URL = "https://oauth2.googleapis.com/token"
+ANTIGRAVITY_DEFAULT_CLIENT_ID = "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com"
+ANTIGRAVITY_CACHE = CONFIG_DIR / "antigravity.json"
+ANTIGRAVITY_USER_AGENT = "antigravity/cli/2.0.0"
+ANTIGRAVITY_DEFAULT_PROJECT = "aicode-consumers"
+ANTIGRAVITY_REFRESH_BUFFER = 120
 CODEX_TOKEN_URL = "https://auth.openai.com/oauth/token"
 CODEX_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
 CODEX_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
@@ -1160,7 +1169,74 @@ def grok_from_billing(config: dict[str, Any], email: str, plan: str) -> Provider
     return result
 
 
+def collect_grok_spend() -> Provider | None:
+    """Mirror ~/scripts/grok-spend's completed turns since API-key use."""
+    since = dt.datetime.fromisoformat(os.environ.get(
+        "GROK_API_KEY_SINCE", "2026-09-22T13:58:03Z").replace("Z", "+00:00")).timestamp()
+    roots = [grok_home() / "sessions", *(home / ".grok" / "sessions" for home in machine_homes())]
+    seen = set()
+    total = daily = count = 0
+    today = dt.datetime.now(dt.timezone.utc).date().isoformat()
+    for root in roots:
+        try:
+            canonical = root.resolve()
+            if canonical in seen or not root.is_dir():
+                continue
+            seen.add(canonical)
+            for path in root.rglob("updates.jsonl"):
+                try:
+                    if path.stat().st_mtime < since:
+                        continue
+                except OSError:
+                    continue
+                created = None
+                try:
+                    stamp = read_json(path.parent / "summary.json").get("created_at")
+                    if stamp:
+                        created = dt.datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
+                except (OSError, ValueError, TypeError):
+                    pass
+                try:
+                    with path.open(encoding="utf-8") as stream:
+                        for line in stream:
+                            if "turn_completed" not in line:
+                                continue
+                            try:
+                                event = json.loads(line)
+                                update = (event.get("params") or {}).get("update") or {}
+                                if update.get("sessionUpdate") != "turn_completed":
+                                    continue
+                                stamp = event.get("timestamp")
+                                if stamp is None:
+                                    stamp = created
+                                if stamp is None or stamp < since:
+                                    continue
+                                ticks = int((update.get("usage") or {}).get("costUsdTicks") or 0)
+                                if ticks < 0:
+                                    continue
+                                day = dt.datetime.fromtimestamp(stamp, dt.timezone.utc).date().isoformat()
+                                total += ticks
+                                count += 1
+                                if day == today:
+                                    daily += ticks
+                            except (ValueError, TypeError, OverflowError):
+                                continue
+                except OSError:
+                    continue
+        except OSError:
+            continue
+    if not count:
+        return None
+    return Provider("Grok", "API usage", plan="API - local CLI", meters=[
+        Meter("Total", used=f"${total / 10_000_000_000:.2f}"),
+        Meter("Today (UTC)", used=f"${daily / 10_000_000_000:.2f}"),
+    ])
+
+
 def collect_grok() -> Provider:
+    spend = collect_grok_spend()
+    if spend is not None:
+        return spend
     path = grok_auth_path()
     if not path.exists():
         return Provider("Grok", "SuperGrok", error="no local session found")
@@ -1194,6 +1270,372 @@ def collect_grok() -> Provider:
         return grok_from_billing(billing.get("config") or billing, email, plan)
     except Exception as exc:
         return Provider("Grok", "SuperGrok", error=str(exc))
+
+
+def antigravity_keyring_read() -> str | None:
+    """Read the Antigravity CLI (`agy`) OAuth credential from the OS keyring
+    (service `gemini`, user `antigravity`)."""
+    if sys.platform == "win32":
+        import ctypes
+        import ctypes.wintypes as w
+
+        class CREDENTIALW(ctypes.Structure):
+            _fields_ = [
+                ("Flags", w.DWORD),
+                ("Type", w.DWORD),
+                ("TargetName", w.LPWSTR),
+                ("Comment", w.LPWSTR),
+                ("LastWritten", w.FILETIME),
+                ("CredentialBlobSize", w.DWORD),
+                ("CredentialBlob", ctypes.POINTER(ctypes.c_ubyte)),
+                ("Persist", w.DWORD),
+                ("AttributeCount", w.DWORD),
+                ("Attributes", ctypes.c_void_p),
+                ("TargetAlias", w.LPWSTR),
+                ("UserName", w.LPWSTR),
+            ]
+
+        advapi32 = ctypes.windll.advapi32
+        advapi32.CredReadW.argtypes = [w.LPCWSTR, w.DWORD, w.DWORD, ctypes.POINTER(ctypes.POINTER(CREDENTIALW))]
+        advapi32.CredReadW.restype = w.BOOL
+        advapi32.CredFree.argtypes = [ctypes.c_void_p]
+        pcred = ctypes.POINTER(CREDENTIALW)()
+        if not advapi32.CredReadW("gemini:antigravity", 1, 0, ctypes.byref(pcred)) or not pcred:
+            return None
+        try:
+            size = pcred.contents.CredentialBlobSize
+            raw = bytes(pcred.contents.CredentialBlob[:size]) if size else b""
+        finally:
+            advapi32.CredFree(pcred)
+        if not raw:
+            return None
+        for encoding in ("utf-8", "utf-16-le"):
+            try:
+                return raw.decode(encoding)
+            except UnicodeDecodeError:
+                continue
+        return None
+
+    if sys.platform == "darwin":
+        cmd = ["security", "find-generic-password", "-s", "gemini", "-a", "antigravity", "-w"]
+    else:
+        cmd = ["secret-tool", "lookup", "service", "gemini", "username", "antigravity"]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=5, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    text = proc.stdout.strip()
+    return text or None
+
+
+def antigravity_parse_session(raw: str) -> tuple[str, str | None, float | None, str]:
+    text = raw.strip()
+    if text.startswith("go-keyring-base64:"):
+        text = base64.b64decode(text[len("go-keyring-base64:") :].strip()).decode("utf-8")
+    data = json.loads(text)
+    if not isinstance(data, dict):
+        raise RuntimeError("Antigravity keyring entry is not a JSON object")
+    token_obj = data.get("token") if isinstance(data.get("token"), dict) else data
+    access_token = str(token_obj.get("access_token") or "")
+    if not access_token:
+        raise RuntimeError("Antigravity session has no access token")
+    refresh_token = str(token_obj.get("refresh_token") or "") or None
+    expiry: float | None = None
+    expiry_raw = token_obj.get("expiry")
+    if isinstance(expiry_raw, str) and expiry_raw:
+        try:
+            expiry = dt.datetime.fromisoformat(expiry_raw.replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            expiry = None
+    email = str(data.get("id_token_email") or data.get("email") or "")
+    return access_token, refresh_token, expiry, email
+
+
+def antigravity_merge_cache(
+    access_token: str, refresh_token: str | None, expiry: float | None, email: str
+) -> tuple[str, str | None, float | None, str]:
+    try:
+        cached = read_json(ANTIGRAVITY_CACHE)
+    except Exception:
+        return access_token, refresh_token, expiry, email
+    cached_email = str(cached.get("email") or "")
+    if email and cached_email and email.lower() != cached_email.lower():
+        return access_token, refresh_token, expiry, email
+    cached_token = str(cached.get("access_token") or "")
+    cached_expiry_raw = str(cached.get("expiry") or "")
+    if not cached_token or not cached_expiry_raw:
+        return access_token, refresh_token, expiry, email
+    try:
+        cached_expiry = dt.datetime.fromisoformat(cached_expiry_raw.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return access_token, refresh_token, expiry, email
+    if expiry is not None and expiry >= cached_expiry:
+        return access_token, refresh_token, expiry, email
+    return cached_token, refresh_token, cached_expiry, email or cached_email
+
+
+def antigravity_config_str(env_key: str, json_key: str) -> str | None:
+    env_val = os.environ.get(env_key, "").strip()
+    if env_val:
+        return env_val
+    try:
+        val = str(read_json(CONFIG_FILE).get(json_key) or "").strip()
+        return val or None
+    except Exception:
+        return None
+
+
+def antigravity_find_agy() -> str | None:
+    found = shutil.which("agy")
+    if found:
+        return found
+    home = Path.home()
+    candidates: list[Path] = []
+    if sys.platform == "win32":
+        local_app = os.environ.get("LOCALAPPDATA")
+        if local_app:
+            candidates.append(Path(local_app) / "agy" / "bin" / "agy.exe")
+        candidates.extend([
+            home / "AppData" / "Local" / "agy" / "bin" / "agy.exe",
+            home / ".local" / "bin" / "agy.exe",
+            home / "AppData" / "Local" / "Programs" / "antigravity" / "agy.exe",
+        ])
+    else:
+        candidates.extend([
+            home / ".agy" / "bin" / "agy",
+            home / ".local" / "bin" / "agy",
+            home / "bin" / "agy",
+            Path("/opt/homebrew/bin/agy"),
+            Path("/usr/local/bin/agy"),
+        ])
+    for path in candidates:
+        if path.is_file():
+            return str(path)
+    return None
+
+
+def antigravity_refresh_session(
+    access_token: str, refresh_token: str | None, email: str
+) -> tuple[str, str | None, float | None, str]:
+    """Refresh directly via OAuth when client_secret is configured, otherwise
+    delegate to `agy` in the background (`agy models`, then `agy acp --stdio`)."""
+    client_secret = antigravity_config_str("ANTIGRAVITY_CLIENT_SECRET", "antigravity_client_secret")
+    if client_secret and refresh_token:
+        try:
+            client_id = antigravity_config_str("ANTIGRAVITY_CLIENT_ID", "antigravity_client_id") or ANTIGRAVITY_DEFAULT_CLIENT_ID
+            body = request_form(
+                ANTIGRAVITY_TOKEN_URL,
+                {
+                    "grant_type": "refresh_token",
+                    "refresh_token": refresh_token,
+                    "client_id": client_id,
+                    "client_secret": client_secret,
+                },
+            )
+            new_token = str(body.get("access_token") or "")
+            if new_token:
+                expires_in = int(body.get("expires_in") or 3600)
+                new_expiry = time.time() + expires_in
+                expiry_iso = dt.datetime.fromtimestamp(new_expiry, tz=dt.timezone.utc).isoformat()
+                try:
+                    write_private_json(ANTIGRAVITY_CACHE, {"access_token": new_token, "expiry": expiry_iso, "email": email})
+                except Exception:
+                    pass
+                return new_token, refresh_token, new_expiry, email
+        except Exception:
+            pass
+
+    binary = antigravity_find_agy()
+    if not binary:
+        raise RuntimeError("Antigravity session expired; run `agy` to sign in again")
+    kwargs: dict[str, Any] = {
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "timeout": 20,
+        "check": False,
+    }
+    if sys.platform == "win32":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+
+    subprocess.run([binary, "models"], stdin=subprocess.DEVNULL, **kwargs)
+    raw = antigravity_keyring_read()
+    if raw:
+        tok, rtok, exp, mail = antigravity_parse_session(raw)
+        if tok != access_token or (exp is not None and exp > time.time() + ANTIGRAVITY_REFRESH_BUFFER):
+            return tok, rtok, exp, mail
+
+    init_msg = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1}}) + "\n"
+    subprocess.run([binary, "acp", "--stdio"], input=init_msg.encode("utf-8"), **kwargs)
+    raw = antigravity_keyring_read()
+    if not raw:
+        raise RuntimeError("Antigravity session missing after refresh")
+    tok, rtok, exp, mail = antigravity_parse_session(raw)
+    if tok == access_token and exp is not None and exp <= time.time() + ANTIGRAVITY_REFRESH_BUFFER:
+        raise RuntimeError("Antigravity session expired; run `agy` to sign in again")
+    return tok, rtok, exp, mail
+
+
+def antigravity_fraction_to_used(remaining: float) -> float:
+    return round(min(1.0, max(0.0, 1.0 - remaining)) * 100.0, 1)
+
+
+def antigravity_window_sort_key(bucket: dict[str, Any]) -> int:
+    window = str(bucket.get("window") or "").lower()
+    bucket_id = str(bucket.get("bucketId") or bucket.get("id") or "").lower()
+    if "5h" in window or "session" in window or "5h" in bucket_id:
+        return 0
+    if "week" in window or "7d" in window or "week" in bucket_id:
+        return 1
+    return 2
+
+
+def antigravity_gemini_window_label(bucket: dict[str, Any]) -> str | None:
+    key = antigravity_window_sort_key(bucket)
+    if key == 0:
+        return "Session"
+    if key == 1:
+        return "Weekly"
+    return None
+
+
+def antigravity_gemini_meters(models_payload: dict[str, Any]) -> list[Meter]:
+    models = models_payload.get("models")
+    if not isinstance(models, dict):
+        return []
+    min_session: tuple[float, str | None] | None = None
+    min_weekly: tuple[float, str | None] | None = None
+    for model_id, entry in models.items():
+        if not isinstance(entry, dict) or not str(model_id).lower().startswith("gemini"):
+            continue
+        info = entry.get("quotaInfo")
+        if isinstance(info, dict):
+            rem = float(info.get("remainingFraction", 0.0))
+            reset = str(info.get("resetTime") or "") or None
+            if min_session is None or rem < min_session[0]:
+                min_session = (rem, reset)
+        weekly = entry.get("weeklyQuotaInfo")
+        if isinstance(weekly, dict):
+            rem = float(weekly.get("remainingFraction", 0.0))
+            reset = str(weekly.get("resetTime") or "") or None
+            if min_weekly is None or rem < min_weekly[0]:
+                min_weekly = (rem, reset)
+
+    out: list[Meter] = []
+    if min_session is not None:
+        used = antigravity_fraction_to_used(min_session[0])
+        out.append(Meter("Session", used, min_session[1] if used > 0 else None))
+    if min_weekly is not None:
+        used = antigravity_fraction_to_used(min_weekly[0])
+        out.append(Meter("Weekly", used, min_weekly[1] if used > 0 else None))
+    return out
+
+
+def antigravity_email_from_lca(lca: dict[str, Any]) -> str:
+    uri = lca.get("manageSubscriptionUri") or (lca.get("currentTier") or {}).get("upgradeSubscriptionUri")
+    if not isinstance(uri, str) or "?" not in uri:
+        return ""
+    params = urllib.parse.parse_qs(urllib.parse.urlparse(uri).query)
+    for key, values in params.items():
+        if key.lower() == "email" and values and values[0]:
+            return values[0]
+    return ""
+
+
+def antigravity_show_third_party() -> bool:
+    """Whether to also show Antigravity's shared Claude/GPT quota buckets."""
+    try:
+        data = read_json(CONFIG_FILE)
+        return bool(data.get("antigravity_show_third_party", False))
+    except Exception:
+        return False
+
+
+def collect_antigravity() -> Provider:
+    raw = antigravity_keyring_read()
+    if not raw:
+        return Provider("Antigravity", "Google", error="no local session found")
+    try:
+        access_token, refresh_token, expiry, email = antigravity_merge_cache(*antigravity_parse_session(raw))
+        if expiry is not None and expiry <= time.time() + ANTIGRAVITY_REFRESH_BUFFER:
+            try:
+                access_token, refresh_token, expiry, email = antigravity_refresh_session(access_token, refresh_token, email)
+            except Exception:
+                pass
+        headers = {
+            "Authorization": f"Bearer {access_token}",
+            "User-Agent": ANTIGRAVITY_USER_AGENT,
+        }
+        lca_body = {"metadata": {"ideType": "ANTIGRAVITY"}}
+        try:
+            lca = request_json(ANTIGRAVITY_LOAD_CODE_ASSIST_URL, method="POST", headers=headers, body=lca_body)
+        except RuntimeError as exc:
+            if "HTTP 401" not in str(exc):
+                raise
+            access_token, refresh_token, _, email = antigravity_refresh_session(access_token, refresh_token, email)
+            headers["Authorization"] = f"Bearer {access_token}"
+            lca = request_json(ANTIGRAVITY_LOAD_CODE_ASSIST_URL, method="POST", headers=headers, body=lca_body)
+
+        project = str(lca.get("cloudaicompanionProject") or ANTIGRAVITY_DEFAULT_PROJECT)
+        paid_tier = lca.get("paidTier") if isinstance(lca.get("paidTier"), dict) else {}
+        current_tier = lca.get("currentTier") if isinstance(lca.get("currentTier"), dict) else {}
+        plan = str(paid_tier.get("name") or current_tier.get("name") or "Antigravity")
+        if not email:
+            email = antigravity_email_from_lca(lca)
+
+        show_third_party = antigravity_show_third_party()
+        project_body = {"project": project}
+        summary: dict[str, Any] | None = None
+        try:
+            summary = request_json(ANTIGRAVITY_QUOTA_SUMMARY_URL, method="POST", headers=headers, body=project_body)
+        except Exception:
+            pass
+
+        result = Provider("Antigravity", "Google", plan, email)
+        third_party_meters: list[Meter] = []
+        if summary is not None:
+            groups = summary.get("groups")
+            if groups is None and isinstance(summary.get("response"), dict):
+                groups = summary["response"].get("groups")
+            for group in groups or []:
+                if not isinstance(group, dict):
+                    continue
+                group_name = str(group.get("displayName") or "")
+                group_lower = group_name.lower()
+                buckets = [b for b in (group.get("buckets") or []) if isinstance(b, dict)]
+                buckets.sort(key=antigravity_window_sort_key)
+                for bucket in buckets:
+                    bucket_id = str(bucket.get("bucketId") or bucket.get("id") or "").lower()
+                    is_gemini = "gemini" in group_lower or bucket_id.startswith("gemini")
+                    is_third_party = "claude" in group_lower or "gpt" in group_lower or bucket_id.startswith("3p")
+                    if not is_gemini and not (show_third_party and is_third_party):
+                        continue
+                    label = antigravity_gemini_window_label(bucket)
+                    if not label:
+                        continue
+                    used = antigravity_fraction_to_used(float(bucket.get("remainingFraction", 0.0)))
+                    reset = (str(bucket.get("resetTime") or "") or None) if used > 0 else None
+                    if is_gemini:
+                        result.meters.append(Meter(label, used, reset))
+                    else:
+                        tp_label = "Claude/GPT 5h" if label == "Session" else "Claude/GPT Weekly"
+                        third_party_meters.append(Meter(tp_label, used, reset))
+
+        if not result.meters:
+            models: dict[str, Any] | None = None
+            try:
+                models = request_json(ANTIGRAVITY_AVAILABLE_MODELS_URL, method="POST", headers=headers, body=project_body)
+            except Exception:
+                pass
+            if summary is None and models is None:
+                raise RuntimeError("Antigravity quota endpoints returned no data")
+            if models is not None:
+                result.meters.extend(antigravity_gemini_meters(models))
+        result.meters.extend(third_party_meters)
+        return result
+    except Exception as exc:
+        return Provider("Antigravity", "Google", error=str(exc))
 
 
 def session_active(provider: Provider) -> bool:
@@ -1557,7 +1999,7 @@ def collect_all() -> list[Provider]:
         ("claude", profile, None) for profile in claude_profiles
     ]
     codex_jobs = [("codex", home, name) for home, name in codex_collect_jobs()]
-    jobs.extend((("cursor", None, None), ("grok", None, None)))
+    jobs.extend((("cursor", None, None), ("grok", None, None), ("antigravity", None, None)))
 
     def run(job: tuple[str, Path | None, str | None]) -> Provider:
         kind, path, account = job
@@ -1569,7 +2011,9 @@ def collect_all() -> list[Provider]:
             return collect_codex(path, account or CODEX_LIVE_ACCOUNT)
         if kind == "cursor":
             return collect_cursor()
-        return collect_grok()
+        if kind == "grok":
+            return collect_grok()
+        return collect_antigravity()
 
     # Two Codex app-servers at once time out or steal each other's auth.
     # Collect those homes one after another; everything else can overlap.
@@ -1729,7 +2173,7 @@ def plain(results: list[Provider]) -> str:
             lines.append(f"  ! {provider.error}")
         for meter in provider.meters:
             percent = "--" if meter.percent is None else f"{meter.percent:.0f}%"
-            raw = f" ({meter.used}/{meter.limit})" if meter.used not in (None, "None") and meter.limit not in (None, "None") else ""
+            raw = (f" ({meter.used}/{meter.limit})" if meter.limit else f" ({meter.used})") if meter.used else ""
             lines.append(f"  {meter.label:<15} {bar(meter.percent)} {percent:>4}{raw} {reset_text(meter.reset_at)}".rstrip())
         lines.extend(f"  {item}" for item in provider.details)
         lines.append("")
@@ -1747,6 +2191,7 @@ def tui_colors() -> dict[str, int]:
             "openai": 36 if rich else curses.COLOR_GREEN,
             "cursor": 252 if rich else curses.COLOR_WHITE,
             "grok": 180 if rich else curses.COLOR_YELLOW,
+            "antigravity": 75 if rich else curses.COLOR_BLUE,
             "amber": 214 if rich else curses.COLOR_YELLOW,
             "green": 78 if rich else curses.COLOR_GREEN,
             "red": 203 if rich else curses.COLOR_RED,
@@ -1758,7 +2203,7 @@ def tui_colors() -> dict[str, int]:
             curses.init_pair(number, color, -1)
         return {name: curses.color_pair(number) for number, name in enumerate(palette, start=1)}
     except curses.error:
-        return {name: 0 for name in ("cyan", "claude", "openai", "cursor", "grok", "amber", "green", "red", "muted", "dim", "text")}
+        return {name: 0 for name in ("cyan", "claude", "openai", "cursor", "grok", "antigravity", "amber", "green", "red", "muted", "dim", "text")}
 
 
 def tui_add(screen: Any, y: int, x: int, value: str, width: int, attr: int = 0) -> None:
@@ -1772,6 +2217,8 @@ def tui_add(screen: Any, y: int, x: int, value: str, width: int, attr: int = 0) 
 
 
 def tui_value(meter: Meter) -> str:
+    if meter.used is not None and meter.limit is None:
+        return meter.used
     if meter.used not in (None, "None") and meter.limit not in (None, "None"):
         base = f"{meter.used}/{meter.limit}"
         return f"{base} · {meter.percent:.0f}%" if meter.percent is not None else base
@@ -1786,7 +2233,7 @@ def tui_bar(percent: float | None, width: int) -> str:
     return "█" * filled + "░" * (width - filled)
 
 
-PROVIDER_COLOR = {"Claude": "claude", "Codex": "openai", "Cursor": "cursor", "Grok": "grok"}
+PROVIDER_COLOR = {"Claude": "claude", "Codex": "openai", "Cursor": "cursor", "Grok": "grok", "Antigravity": "antigravity"}
 
 
 def provider_accent(index: int, provider: Provider, colors: dict[str, int]) -> int:
@@ -1841,6 +2288,8 @@ def draw_card(
         value = tui_value(meter)
         tui_add(screen, row, x + 3, meter.label, inner_width - len(value) - 1, colors["text"])
         tui_add(screen, row, x + width - len(value) - 3, value, len(value), curses.A_BOLD)
+        if meter.used is not None and meter.limit is None:
+            continue
         attr = meter_attr(meter.percent, accent, colors)
         reset = reset_remaining(meter.reset_at) or "idle"
         tui_add(screen, row + 1, x + 3, tui_bar(meter.percent, inner_width - len(reset) - 2), inner_width - len(reset) - 2, attr)
@@ -1876,6 +2325,11 @@ def draw_compact_tui(screen: Any, results: list[Provider], top: int, colors: dic
         for meter in provider.meters:
             if row >= height - 2:
                 break
+            if meter.used is not None and meter.limit is None:
+                tui_add(screen, row, 4, meter.label, inner_width - len(meter.used) - 2, colors["text"])
+                tui_add(screen, row, width - len(meter.used) - 2, meter.used, len(meter.used), accent | curses.A_BOLD)
+                row += 1
+                continue
             label = meter.label
             has_fraction = meter.used not in (None, "None") and meter.limit not in (None, "None")
             pct = "--" if meter.percent is None else f"{meter.percent:.0f}%"
@@ -2042,6 +2496,7 @@ def doctor() -> None:
     print(f"Codex: {len(codex_profile_dirs())} profile(s); CLI: {'ok' if shutil.which('codex') else 'not found'}")
     print(f"Cursor: {'configured' if CURSOR_CONFIG.exists() else 'not configured'}")
     print(f"Grok: {'logged in' if grok_auth_path().exists() else 'no local session'}")
+    print(f"Antigravity: {'logged in' if antigravity_keyring_read() else 'no local session'}")
     print(f"Alerts: {', '.join(f'{t}%' for t in load_alert_thresholds())} ({CONFIG_FILE.name})")
 
 

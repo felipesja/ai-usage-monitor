@@ -21,6 +21,12 @@ const REFRESH_BUFFER_SECS: i64 = 120;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 pub fn collect() -> Provider {
+    if super::config::grok_removed_marker().exists() {
+        return Provider::with_error("Grok", "SuperGrok", "no local session found".into());
+    }
+    if let Some(provider) = collect_spend() {
+        return provider;
+    }
     let path = grok_auth();
     if !path.exists() {
         return Provider::with_error("Grok", "SuperGrok", "no local session found".into());
@@ -29,6 +35,109 @@ pub fn collect() -> Provider {
         Ok(provider) => provider,
         Err(err) => Provider::with_error("Grok", "SuperGrok", err),
     }
+}
+
+/// Mirrors ~/scripts/grok-spend: completed-turn events since API-key use.
+fn collect_spend() -> Option<Provider> {
+    let since = std::env::var("GROK_API_KEY_SINCE")
+        .unwrap_or_else(|_| "2026-09-22T13:58:03Z".into());
+    let since = iso_to_epoch(&since)?;
+    let mut roots = vec![grok_home().join("sessions")];
+    roots.extend(super::machine_homes().into_iter().map(|home| home.join(".grok/sessions")));
+    let mut seen = std::collections::HashSet::new();
+    let today = epoch_to_iso(now_epoch() as f64);
+    let mut total: u64 = 0;
+    let mut daily: u64 = 0;
+    let mut count = 0;
+    for root in roots {
+        let canonical = std::fs::canonicalize(&root).unwrap_or(root.clone());
+        if !seen.insert(canonical) { continue; }
+        let mut pending = vec![root];
+        while let Some(dir) = pending.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    pending.push(path);
+                } else if entry.file_name() == "updates.jsonl" {
+                    // Logs last written before the API-key period cannot add
+                    // costs to it. Resumed older sessions have a newer mtime.
+                    if entry.metadata().ok().and_then(|meta| meta.modified().ok())
+                        .and_then(|stamp| stamp.duration_since(UNIX_EPOCH).ok())
+                        .is_some_and(|age| (age.as_secs_f64()) < since as f64) {
+                        continue;
+                    }
+                    let created = read_json(&dir.join("summary.json")).ok()
+                        .and_then(|data| data.get("created_at").and_then(Value::as_str).and_then(iso_to_epoch));
+                    let Some(turns) = read_completed_turns(&path, created, since) else { continue };
+                    for (ticks, stamp) in turns {
+                        count += 1;
+                        total = total.saturating_add(ticks);
+                        if epoch_to_iso(stamp).get(..10) == today.get(..10) {
+                            daily = daily.saturating_add(ticks);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if count == 0 { return None; }
+    let mut provider = Provider::new("Grok", "API usage", "API - local CLI", "");
+    for (label, ticks) in [("Total", total), ("Today (UTC)", daily)] {
+        let mut meter = Meter::new(label, None, None);
+        meter.used = Some(format!("${:.2}", ticks as f64 / 10_000_000_000.0));
+        provider.meters.push(meter);
+    }
+    Some(provider)
+}
+
+#[derive(Clone)]
+struct CachedTurns {
+    modified: SystemTime,
+    size: u64,
+    since: i64,
+    created: Option<i64>,
+    turns: Vec<(u64, f64)>,
+}
+
+/// WSL file sharing is expensive for small reads. Read in large blocks and
+/// reuse parsed costs for unchanged files; changed sessions are reread safely.
+fn read_completed_turns(path: &Path, created: Option<i64>, since: i64) -> Option<Vec<(u64, f64)>> {
+    use std::collections::HashMap;
+    use std::io::{BufRead, BufReader};
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedTurns>>> = OnceLock::new();
+    let metadata = std::fs::metadata(path).ok()?;
+    let modified = metadata.modified().ok()?;
+    let size = metadata.len();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(entry) = cache.lock().ok()?.get(path) {
+        if entry.modified == modified && entry.size == size && entry.since == since && entry.created == created {
+            return Some(entry.turns.clone());
+        }
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let mut turns = Vec::new();
+    for line in BufReader::with_capacity(1024 * 1024, file).lines() {
+        let line = line.ok()?;
+        if !line.contains("turn_completed") { continue; }
+        let Ok(event) = serde_json::from_str::<Value>(&line) else { continue };
+        if let Some(cost) = completed_turn_cost(&event, created, since) { turns.push(cost); }
+    }
+    cache.lock().ok()?.insert(path.to_path_buf(), CachedTurns {
+        modified, size, since, created, turns: turns.clone(),
+    });
+    Some(turns)
+}
+
+fn completed_turn_cost(event: &Value, created: Option<i64>, since: i64) -> Option<(u64, f64)> {
+    let update = event.get("params")?.get("update")?;
+    if update.get("sessionUpdate")?.as_str()? != "turn_completed" { return None; }
+    let stamp = event.get("timestamp").and_then(Value::as_f64).or_else(|| created.map(|v| v as f64))?;
+    if stamp < since as f64 { return None; }
+    let ticks = update.get("usage").and_then(|v| v.get("costUsdTicks"))
+        .and_then(Value::as_u64).unwrap_or(0);
+    Some((ticks, stamp))
 }
 
 fn run(path: &Path) -> Result<Provider, String> {
@@ -261,42 +370,43 @@ fn get_json(client: &reqwest::blocking::Client, url: &str, token: &str) -> Resul
         .map_err(|err| err.to_string())
 }
 
-/// Runs `grok logout`. If the CLI is missing, drop `auth.json` so the provider
-/// hides the same way a never-configured one does.
+/// Logs out of the Grok CLI (when an OAuth session exists) and writes the
+/// removal marker so local CLI API-spend session logs stay hidden too.
 pub fn logout() -> Result<(), String> {
-    match grok_command() {
-        Ok(mut command) => {
+    let auth = grok_auth();
+    if auth.exists() {
+        if let Ok(mut command) = grok_command() {
             command.arg("logout");
             #[cfg(windows)]
             {
                 use std::os::windows::process::CommandExt;
                 command.creation_flags(CREATE_NO_WINDOW);
             }
-            let output = command
+            let _ = command
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
-                .output()
-                .map_err(|err| format!("grok logout did not start: {err}"))?;
-            if !output.status.success() {
-                let text = String::from_utf8_lossy(&output.stderr);
-                let text = if text.trim().is_empty() {
-                    String::from_utf8_lossy(&output.stdout)
-                } else {
-                    text
-                };
-                return Err(format!("grok logout failed: {}", text.trim()));
-            }
-            Ok(())
+                .output();
         }
-        Err(_) => {
-            let path = grok_auth();
-            if path.exists() {
-                std::fs::remove_file(&path).map_err(|err| format!("{}: {err}", path.display()))?;
-            }
-            Ok(())
+        if auth.exists() {
+            std::fs::remove_file(&auth).map_err(|err| format!("{}: {err}", auth.display()))?;
         }
     }
+    let marker = super::config::grok_removed_marker();
+    if let Some(parent) = marker.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    std::fs::write(&marker, "").map_err(|err| format!("{}: {err}", marker.display()))?;
+    Ok(())
+}
+
+/// Clears the removal marker so Grok is auto-detected again.
+pub fn restore() -> Result<(), String> {
+    let marker = super::config::grok_removed_marker();
+    if marker.exists() {
+        std::fs::remove_file(&marker).map_err(|err| format!("{}: {err}", marker.display()))?;
+    }
+    Ok(())
 }
 
 fn grok_command() -> Result<Command, String> {
@@ -429,5 +539,58 @@ mod tests {
         assert_eq!(numeric(Some(&json!({ "val": 7 }))), 7.0);
         assert_eq!(numeric(Some(&json!(3.25))), 3.25);
         assert_eq!(numeric(None), 0.0);
+    }
+}
+
+#[cfg(test)]
+mod spend_tests {
+    use super::*;
+
+    // Opt-in benchmark against local sessions, without collecting other providers.
+    #[test]
+    #[ignore]
+    fn local_spend_timing() {
+        for pass in ["cold", "warm"] {
+            let start = std::time::Instant::now();
+            let provider = collect_spend().expect("local Grok events are required");
+            println!("{pass}: {:?}; {:?}", start.elapsed(), provider.meters.iter().map(|m| m.used.clone()).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn cached_files_follow_appends_rewrites_and_cutoff_changes() {
+        use std::io::Write;
+        let path = std::env::temp_dir().join(format!("grok-spend-cache-{}-{}.jsonl", std::process::id(), now_epoch()));
+        let event = |stamp, ticks| format!("{}\n", json!({"timestamp": stamp, "params": {"update": {
+            "sessionUpdate": "turn_completed", "usage": {"costUsdTicks": ticks}
+        }}}));
+        std::fs::write(&path, event(200, 100)).unwrap();
+        assert_eq!(read_completed_turns(&path, None, 100), Some(vec![(100, 200.0)]));
+        assert_eq!(read_completed_turns(&path, None, 100), Some(vec![(100, 200.0)]));
+        let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(event(300, 50).as_bytes()).unwrap();
+        drop(file);
+        assert_eq!(read_completed_turns(&path, None, 100), Some(vec![(100, 200.0), (50, 300.0)]));
+        assert_eq!(read_completed_turns(&path, None, 250), Some(vec![(50, 300.0)]));
+        std::fs::write(&path, event(400, 75)).unwrap();
+        assert_eq!(read_completed_turns(&path, None, 100), Some(vec![(75, 400.0)]));
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(read_completed_turns(&path, None, 100), None);
+    }
+
+    #[test]
+    fn completed_events_use_their_timestamp_and_turn_cost() {
+        let event = json!({"timestamp": 200.5, "params": {"update": {
+            "sessionUpdate": "turn_completed", "usage": {"costUsdTicks": 123456789}
+        }}});
+        assert_eq!(completed_turn_cost(&event, Some(50), 100), Some((123456789, 200.5)));
+        assert_eq!(completed_turn_cost(&event, None, 201), None);
+        let mut incomplete = event.clone();
+        incomplete["params"]["update"]["sessionUpdate"] = json!("agent_message_chunk");
+        assert_eq!(completed_turn_cost(&incomplete, Some(50), 100), None);
+        let mut no_stamp = event;
+        no_stamp.as_object_mut().unwrap().remove("timestamp");
+        assert_eq!(completed_turn_cost(&no_stamp, Some(150), 100), Some((123456789, 150.0)));
+        assert_eq!(completed_turn_cost(&no_stamp, None, 100), None);
     }
 }

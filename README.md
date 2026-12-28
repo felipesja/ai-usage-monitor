@@ -1,6 +1,6 @@
 # AI Usage Monitor
 
-Native desktop widget for **Windows and macOS** (Tauri) that pins the usage limits of multiple **Claude**, **Codex**, **Cursor Business**, and **Grok** accounts to the corner of your screen — always on top, out of the taskbar/Dock, and starting with the system.
+Native desktop widget for **Windows and macOS** (Tauri) that pins the usage limits of multiple **Claude**, **Codex**, **Cursor Business**, **Grok**, and **Antigravity** accounts to the corner of your screen — always on top, out of the taskbar/Dock, and starting with the system.
 
 It began as a terminal dashboard (TUI) and grew into the native app, which is now the primary way to use it. Accounts are added straight from the widget (which detects the credentials already on the machine); the Python collector — no external dependencies — offers the same setup from the terminal and doubles as a standalone dashboard.
 
@@ -22,7 +22,7 @@ Native Tauri v2 app (`widget/`; WebView2 on Windows, WKWebView on macOS):
 - **Notifications**: a native notification as a limit rises through each configured threshold (default `80, 90, 95, 98, 100`% — see [Notification thresholds](#notification-thresholds)) — once per level, re-arming only after usage drops back below it.
 - **Start on login**: the autostart entry (registry Run entry on Windows, LaunchAgent on macOS) is enabled on the first run of a release build.
 
-Each provider uses its brand color (Claude coral, OpenAI green, Cursor white, Grok sand) and is identified by the account's real email. With more than one Claude account, the ones **not in use** get a cyan `◉ STANDBY` marker — the account in use is the one the Claude Code CLI is logged into, detected across environments (Windows and WSL alike), falling back to the open 5h session window when no CLI login is found. An external launcher or router can optionally publish `~/.config/ai-usage-monitor/claude-active-account.json` with `email` and Unix `updated_at`; a fresh hint takes precedence for one 5h window, and the app otherwise keeps its normal detection. Two or more Codex accounts get the same marker: the unbadged one is the Codex CLI login. Limits show up as `Session` (5h window) and `Weekly` (7-day window).
+Each provider uses its brand color (Claude coral, OpenAI green, Cursor white, Grok sand, Antigravity blue) and is identified by the account's real email. With more than one Claude account, the ones **not in use** get a cyan `◉ STANDBY` marker — the account in use is the one the Claude Code CLI is logged into, detected across environments (Windows and WSL alike), falling back to the open 5h session window when no CLI login is found. An external launcher or router can optionally publish `~/.config/ai-usage-monitor/claude-active-account.json` with `email` and Unix `updated_at`; a fresh hint takes precedence for one 5h window, and the app otherwise keeps its normal detection. Two or more Codex accounts get the same marker: the unbadged one is the Codex CLI login. Limits show up as `Session` (5h window) and `Weekly` (7-day window).
 
 Build and implementation details: [`widget/README.md`](widget/README.md).
 
@@ -31,7 +31,7 @@ Build and implementation details: [`widget/README.md`](widget/README.md).
 The widget is **self-contained**: collection runs in Rust inside the app itself — no WSL, no Python, no external processes.
 
 ```
-Tauri (Rust) → native collector → Claude, Codex, Cursor, and Grok APIs
+Tauri (Rust) → native collector → Claude, Codex, Cursor, Grok, and Antigravity APIs
 ```
 
 Credentials live in `~/.config/ai-usage-monitor/` (`%USERPROFILE%\.config\ai-usage-monitor\` on Windows), in the same format the Python collector uses — both read the same store. Since the limits are server-side, the numbers are identical no matter where the read happens.
@@ -89,6 +89,7 @@ Press `a` (or the `⚙` button) to open the accounts view:
 - **Claude**: the widget detects the logins already on the machine — macOS Keychain entries (one per Claude Code config dir, including custom `CLAUDE_CONFIG_DIR` setups) and `~/.claude*/.credentials.json` files — and registers one per click. Sources whose account is already registered are hidden; adding reads the credential (macOS asks for permission), identifies the account, and names the profile after its email.
 - **Codex**: the live Codex CLI session is detected automatically. Extra accounts are added with `+ add` (captures the current CLI login) or the CLI commands below.
 - **Grok**: nothing to set up — detected automatically from a `grok login` session (`~/.grok/auth.json`).
+- **Antigravity**: nothing to set up — detected automatically from an Antigravity CLI (`agy`) OAuth session in the OS keyring (`gemini` / `antigravity`).
 - **Cursor**: enter the Admin API key (plus your email) or the dashboard cookie directly in the form.
 
 The CLI commands below do the same from the terminal and remain the only path on headless setups.
@@ -170,3 +171,22 @@ Usage is the SuperGrok / Grok Build weekly credit window, not xAI API prepaid cr
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+### Grok API spend (local CLI)
+
+The monitor shows **Total** and **Today (UTC)** in USD without quota bars.
+It sums `costUsdTicks` from `turn_completed` events in `updates.jsonl`,
+using 10 billion ticks per dollar and the event timestamp for the UTC day.
+This matches `~/scripts/grok-spend` and follows completed turns even when
+`usage.json` has not been refreshed. Costs during an unfinished turn are
+visible once the CLI writes its completion event. Logs last written before
+the API-key period are skipped; older sessions resumed after that date remain
+included. The widget caches parsed costs from unchanged logs and reads changed
+logs in large blocks to reduce WSL file-sharing overhead.
+
+The API-key period starts at `2026-09-22T13:58:03Z`, matching the existing
+script. Set `GROK_API_KEY_SINCE` to override it. Windows also reads running
+WSL distributions. No API key or additional credentials are needed.
+Totals cover local Grok CLI events only, excluding other tools using the
+same key and earlier subscription usage. Without completed local turns,
+the existing SuperGrok collector is used.

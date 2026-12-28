@@ -18,7 +18,7 @@ Native desktop widget (Tauri v2; WebView2 on Windows, WKWebView on macOS) carryi
 
 ### Windows
 
-Requirements (installable via winget): Rust (rustup, MSVC toolchain), Visual Studio Build Tools 2022 with C++, WebView2 Runtime, Node.js.
+Requirements (installable via winget): Rust (rustup, MSVC toolchain), Visual Studio Build Tools 2022 with C++ and the Windows 11 SDK, WebView2 Runtime, Node.js.
 
 The build must run on the Windows filesystem — cargo does not work well under `\\wsl.localhost`, so it cannot be compiled from WSL.
 
@@ -27,6 +27,10 @@ npm install
 npm run dev      # dev mode
 npm run build    # release: src-tauri\target\release\ai-usage-widget.exe + NSIS installer in ...\release\bundle\nsis\
 ```
+
+The npm commands automatically load the x64 MSVC environment on Windows.
+If SDK files such as `kernel32.lib` are missing, repair the Windows SDK
+installation before building.
 
 ### macOS
 

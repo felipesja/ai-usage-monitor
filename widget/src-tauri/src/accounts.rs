@@ -31,6 +31,18 @@ pub struct Detection {
     pub claude: Vec<Candidate>,
     pub cursor: CursorDetection,
     pub codex: CodexDetection,
+    pub grok: GrokDetection,
+    pub antigravity: AntigravityDetection,
+}
+
+#[derive(Serialize)]
+pub struct GrokDetection {
+    pub hidden: bool,
+}
+
+#[derive(Serialize)]
+pub struct AntigravityDetection {
+    pub show_third_party: bool,
 }
 
 #[derive(Serialize)]
@@ -65,6 +77,12 @@ pub fn detect() -> Detection {
         claude: claude_candidates,
         cursor: detect_cursor(),
         codex: detect_codex(),
+        grok: GrokDetection {
+            hidden: crate::collector::config::grok_removed_marker().exists(),
+        },
+        antigravity: AntigravityDetection {
+            show_third_party: crate::collector::config::antigravity_show_third_party(),
+        },
     }
 }
 

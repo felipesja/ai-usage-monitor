@@ -3,9 +3,9 @@
   "private": true,
   "version": "0.1.0",
   "scripts": {
-    "tauri": "tauri",
-    "dev": "tauri dev",
-    "build": "tauri build"
+    "tauri": "node tauri-launcher.cjs",
+    "dev": "node tauri-launcher.cjs dev",
+    "build": "node tauri-launcher.cjs build"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2"

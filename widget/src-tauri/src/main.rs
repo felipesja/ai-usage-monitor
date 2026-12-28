@@ -95,11 +95,22 @@ async fn remove_codex_account() -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(collector::codex::logout).await.map_err(|err| err.to_string())?
 }
 
-/// Logs the Grok CLI out (`grok logout`). Falls back to deleting `auth.json`
-/// when the binary is not on PATH.
+/// Logs the Grok CLI out (when an OAuth session exists) and marks Grok as
+/// removed so local API-spend session logs stay hidden too.
 #[tauri::command]
 async fn remove_grok_account() -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(collector::grok::logout).await.map_err(|err| err.to_string())?
+}
+
+/// Clears the Grok removal marker so the provider is auto-detected again.
+#[tauri::command]
+fn restore_grok_account() -> Result<(), String> {
+    collector::grok::restore()
+}
+
+#[tauri::command]
+fn set_antigravity_third_party(enabled: bool) -> Result<(), String> {
+    collector::config::set_antigravity_show_third_party(enabled)
 }
 
 const MARGIN: i32 = 12;
@@ -337,7 +348,9 @@ fn main() {
             save_cursor_config,
             remove_cursor_config,
             remove_codex_account,
-            remove_grok_account
+            remove_grok_account,
+            restore_grok_account,
+            set_antigravity_third_party
         ])
         .on_window_event(|window, event| {
             // Alt+F4 (and any close) becomes hide-to-tray.

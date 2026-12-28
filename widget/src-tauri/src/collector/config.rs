@@ -56,6 +56,11 @@ pub fn config_file() -> PathBuf {
     config_dir().join("config.json")
 }
 
+/// Cached Antigravity access token written by direct OAuth refresh.
+pub fn antigravity_cache() -> PathBuf {
+    config_dir().join("antigravity.json")
+}
+
 /// Marks that the user removed Codex from the widget's Accounts view. Codex
 /// owns no credential this app writes — `codex logout` clears its CLI auth,
 /// but the local session cache can still make `collect()` succeed against
@@ -63,6 +68,13 @@ pub fn config_file() -> PathBuf {
 /// login` produces live data again, at which point it is cleared automatically.
 pub fn codex_removed_marker() -> PathBuf {
     config_dir().join("codex-removed")
+}
+
+/// Marks that the user removed Grok from the widget's Accounts view. Suppresses
+/// both local CLI API-spend session logs and any lingering CLI auth until
+/// restored from Accounts.
+pub fn grok_removed_marker() -> PathBuf {
+    config_dir().join("grok-removed")
 }
 
 /// Percentages at which a limit fires a notification. Mirrors
@@ -108,6 +120,70 @@ pub fn alert_thresholds() -> Vec<f64> {
         Ok(value) => normalize_thresholds(value.get("alert_thresholds")),
         Err(_) => default_alert_thresholds(),
     }
+}
+
+/// Whether Antigravity should also display the shared Claude/GPT quota pool
+/// alongside Gemini's Session and Weekly meters. Defaults to false.
+pub fn antigravity_show_third_party() -> bool {
+    read_json(&config_file())
+        .ok()
+        .and_then(|value| value.get("antigravity_show_third_party").and_then(Value::as_bool))
+        .unwrap_or(false)
+}
+
+pub fn set_antigravity_show_third_party(enabled: bool) -> Result<(), String> {
+    let path = config_file();
+    let mut data = read_json(&path).unwrap_or_else(|_| {
+        serde_json::json!({ "alert_thresholds": default_alert_thresholds() })
+    });
+    if !data.is_object() {
+        data = serde_json::json!({ "alert_thresholds": default_alert_thresholds() });
+    }
+    if let Some(obj) = data.as_object_mut() {
+        obj.insert("antigravity_show_third_party".into(), Value::Bool(enabled));
+    }
+    write_json(&path, &data)
+}
+
+/// Optional Google OAuth client_secret for direct token refresh without
+/// spawning `agy`. Read from `ANTIGRAVITY_CLIENT_SECRET` or `config.json`.
+pub fn antigravity_client_secret() -> Option<String> {
+    if let Ok(value) = std::env::var("ANTIGRAVITY_CLIENT_SECRET") {
+        let trimmed = value.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    read_json(&config_file())
+        .ok()
+        .and_then(|value| {
+            value
+                .get("antigravity_client_secret")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+}
+
+/// Optional override for the Antigravity OAuth client_id.
+pub fn antigravity_client_id() -> Option<String> {
+    if let Ok(value) = std::env::var("ANTIGRAVITY_CLIENT_ID") {
+        let trimmed = value.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    read_json(&config_file())
+        .ok()
+        .and_then(|value| {
+            value
+                .get("antigravity_client_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
 }
 
 pub fn read_json(path: &Path) -> Result<Value, String> {
