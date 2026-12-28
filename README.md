@@ -90,7 +90,7 @@ Press `a` (or the `⚙` button) to open the accounts view:
 - **Codex**: the live Codex CLI session is detected automatically. Extra accounts are added with `+ add` (captures the current CLI login) or the CLI commands below.
 - **Grok**: nothing to set up — detected automatically from a `grok login` session (`~/.grok/auth.json`).
 - **Antigravity**: nothing to set up — detected automatically from an Antigravity CLI (`agy`) OAuth session in the OS keyring (`gemini` / `antigravity`).
-- **Cursor**: enter the Admin API key (plus your email) or the dashboard cookie directly in the form.
+- **Cursor**: pick the Cursor CLI session, or enter the Admin API key (plus your email) in the form.
 
 The CLI commands below do the same from the terminal and remain the only path on headless setups.
 
@@ -144,13 +144,15 @@ ai-usage cursor-admin --email your-email@company.com
 
 The key is read from a hidden prompt. You can create one in Cursor Dashboard → Settings → Admin API Keys.
 
-Without admin permission, use the dashboard's `WorkosCursorSessionToken` cookie:
+Without admin permission, use the Cursor CLI login (`cursor-agent login`), found on Windows and in running WSL distros:
 
 ```bash
-ai-usage cursor-cookie
+ai-usage cursor-cli
 ```
 
-That alternative relies on the dashboard's internal endpoint and may need adjusting if Cursor changes it.
+The CLI token lasts about 60 days and the CLI renews it. On macOS the CLI keeps it in the Keychain, which is not read yet.
+
+It relies on the dashboard's internal endpoint and may need adjusting if Cursor changes it. The old `cursor-cookie` method is gone: the browser cookie now expires within an hour. Existing cookie configs use the CLI login instead.
 
 ### Grok (SuperGrok)
 

@@ -1,7 +1,7 @@
 //! Account registration from the widget UI — detects Claude credentials on the
 //! machine (macOS Keychain entries, `~/.claude*` credential files), registers
 //! them as profiles in the shared store, and manages the Cursor config. The
-//! Python CLI (`claude-add`, `cursor-admin`, `cursor-cookie`) remains the
+//! Python CLI (`claude-add`, `cursor-admin`, `cursor-cli`) remains the
 //! headless path; both write the same store.
 
 use std::fs;
@@ -12,6 +12,7 @@ use serde_json::Value;
 
 use crate::collector::claude;
 use crate::collector::codex;
+use crate::collector::cursor;
 use crate::collector::config::{
     claude_dir, codex_dir, cursor_config, default_codex_home, home, read_json, write_json,
 };
@@ -99,7 +100,7 @@ fn detect_codex() -> CodexDetection {
 }
 
 /// Non-secret Cursor metadata for prefilling the account editor. The stored
-/// key/cookie deliberately never crosses the backend boundary.
+/// key deliberately never crosses the backend boundary.
 fn detect_cursor() -> CursorDetection {
     let path = cursor_config();
     let Ok(config) = read_json(&path) else {
@@ -306,7 +307,7 @@ pub fn remove_claude(profile: &str) -> Result<(), String> {
     fs::remove_dir_all(&dir).map_err(|err| err.to_string())
 }
 
-/// Mirrors the Python CLI's cursor-admin / cursor-cookie validations and file
+/// Mirrors the Python CLI's cursor-admin / cursor-cli validations and file
 /// format (`cursor.json`).
 pub fn save_cursor(method: &str, secret: &str, email: &str) -> Result<(), String> {
     let secret = secret.trim();
@@ -324,17 +325,11 @@ pub fn save_cursor(method: &str, secret: &str, email: &str) -> Result<(), String
                 &serde_json::json!({"method": "admin_key", "admin_key": secret, "email": email}),
             )
         }
-        "dashboard_cookie" => {
-            let value = secret.strip_prefix("WorkosCursorSessionToken=").unwrap_or(secret);
-            if value.len() < 100 || !(value.contains("%3A%3A") || value.contains("::")) {
-                return Err(
-                    "the cookie does not look like a complete WorkosCursorSessionToken".into()
-                );
+        "cli_session" => {
+            if cursor::cli_sessions().is_empty() {
+                return Err("no Cursor CLI session found; run: cursor-agent login".into());
             }
-            write_json(
-                &cursor_config(),
-                &serde_json::json!({"method": "dashboard_cookie", "session_cookie": value}),
-            )
+            write_json(&cursor_config(), &serde_json::json!({"method": "cli_session"}))
         }
         _ => Err(format!("unknown method: {method}")),
     }

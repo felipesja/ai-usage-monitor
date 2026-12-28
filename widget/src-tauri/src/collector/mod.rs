@@ -7,7 +7,7 @@ pub mod antigravity;
 pub mod config;
 pub mod claude;
 pub mod codex;
-mod cursor;
+pub mod cursor;
 mod date;
 pub mod grok;
 

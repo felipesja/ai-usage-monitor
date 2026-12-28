@@ -79,11 +79,6 @@ CODEX_TOKEN_URL = "https://auth.openai.com/oauth/token"
 CODEX_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
 CODEX_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
 CODEX_REFRESH_BUFFER = 120
-CURSOR_EVENTS_URL = "https://cursor.com/api/dashboard/get-filtered-usage-events"
-# Cursor caps pageSize at 1000 (400 above that); 5 pages covers any real cycle.
-CURSOR_EVENTS_PAGE_SIZE = 1000
-CURSOR_EVENTS_MAX_PAGES = 5
-WEEK_SECONDS = 7 * 24 * 3600
 
 
 @dataclass
@@ -623,90 +618,6 @@ def parse_iso(value: Any) -> float | None:
     return moment.timestamp()
 
 
-def cursor_epoch(value: Any) -> float | None:
-    """`billingCycleStart`/`End` as epoch seconds. The dashboard payload uses
-    ISO-8601 strings; accept a raw epoch-ms number too, defensively."""
-    if value is None:
-        return None
-    if isinstance(value, (int, float)):
-        return float(value) / 1000
-    return parse_iso(value)
-
-
-def cursor_events(token: str, start: float, end: float) -> list[tuple[float, float]]:
-    """(epoch seconds, raw cost in cents) for every usage event in the window.
-
-    Undocumented dashboard endpoint. It rejects the request without an `Origin`
-    header (403 "Invalid origin for state-changing request") — `Referer` alone
-    does not satisfy it."""
-    headers = {
-        "Cookie": f"WorkosCursorSessionToken={token}",
-        "User-Agent": APP,
-        "Origin": "https://cursor.com",
-    }
-    events: list[tuple[float, float]] = []
-    page = 1
-    while page <= CURSOR_EVENTS_MAX_PAGES:
-        payload = request_json(
-            CURSOR_EVENTS_URL,
-            method="POST",
-            headers=headers,
-            body={
-                "startDate": str(int(start * 1000)),
-                "endDate": str(int(end * 1000)),
-                "page": page,
-                "pageSize": CURSOR_EVENTS_PAGE_SIZE,
-            },
-        )
-        for item in payload.get("usageEventsDisplay") or []:
-            try:
-                moment = float(item.get("timestamp")) / 1000
-                cost = float((item.get("tokenUsage") or {}).get("totalCents") or 0)
-            except (TypeError, ValueError):
-                continue
-            events.append((moment, cost))
-        total = int(payload.get("totalUsageEventsCount") or 0)
-        if page * CURSOR_EVENTS_PAGE_SIZE >= total:
-            break
-        page += 1
-    return events
-
-
-def cursor_week_window(cycle_start: float, cycle_end: float, now: float) -> tuple[float, float]:
-    """The cycle-aligned week `now` falls in. Aligning to the cycle keeps the
-    weekly budget an exact share of the monthly quota; the trailing week is
-    short and gets a proportionally smaller budget."""
-    index = max(0, int((now - cycle_start) // WEEK_SECONDS))
-    start = cycle_start + WEEK_SECONDS * index
-    return start, min(start + WEEK_SECONDS, cycle_end)
-
-
-def cursor_weekly_meter(
-    cycle_start: float,
-    cycle_end: float,
-    now: float,
-    plan_total: float,
-    events: list[tuple[float, float]],
-) -> Meter | None:
-    """Pace gauge: this cycle-week's raw spend against its share of the monthly
-    limit. Before the plan overflows, the limit is charged in the same raw
-    model-cost units the events endpoint reports, so no quota-dollar conversion
-    is needed — `used` is simply the window's `tokenUsage.totalCents`. The
-    percent is deliberately not clamped — over 100% is the signal that the burn
-    rate is above what the cycle can sustain."""
-    if cycle_end <= cycle_start or plan_total <= 0:
-        return None
-    start, end = cursor_week_window(cycle_start, cycle_end, now)
-    if end <= start:
-        return None
-    budget = plan_total * (end - start) / (cycle_end - cycle_start)
-    if budget <= 0:
-        return None
-    used = sum(cost for moment, cost in events if start <= moment < end)
-    reset_at = dt.datetime.fromtimestamp(end, dt.timezone.utc).isoformat()
-    return Meter("Weekly", used * 100 / budget, reset_at)
-
-
 def extra_usage_detail(extra: dict[str, Any]) -> str:
     """One line describing the extra-usage credits, or "" when there are none.
 
@@ -964,15 +875,87 @@ def next_month(epoch_ms: int) -> str:
     return value.replace(year=year, month=month, day=day).isoformat()
 
 
+def cursor_user(token: str) -> str:
+    """User id of a Cursor token; `sub` is `<identity provider>|<user id>`."""
+    return str(jwt_claims(token).get("sub") or "").rsplit("|", 1)[-1]
+
+
+def cursor_read_protected(path: Path) -> dict[str, Any]:
+    """On Windows the CLI wraps its auth JSON as `{"version":1,"dpapi":"<base64>"}`,
+    which only the same Windows user can open."""
+    if os.name != "nt":
+        return {}
+    import ctypes
+    import ctypes.wintypes as w
+
+    class DATA_BLOB(ctypes.Structure):
+        _fields_ = [("cbData", w.DWORD), ("pbData", ctypes.c_void_p)]
+
+    sealed = base64.b64decode(read_json(path)["dpapi"])
+    buffer = ctypes.create_string_buffer(sealed, len(sealed))
+    source = DATA_BLOB(len(sealed), ctypes.cast(buffer, ctypes.c_void_p))
+    output = DATA_BLOB()
+    ui_forbidden = 1
+    if not ctypes.windll.crypt32.CryptUnprotectData(
+        ctypes.byref(source), None, None, None, None, ui_forbidden, ctypes.byref(output)
+    ):
+        return {}
+    try:
+        return json.loads(ctypes.string_at(output.pbData, output.cbData))
+    finally:
+        local_free = ctypes.windll.kernel32.LocalFree
+        local_free.argtypes = [ctypes.c_void_p]
+        local_free(output.pbData)
+
+
+def cursor_cli_sessions() -> list[str]:
+    """Unexpired `cursor-agent` tokens on this machine, newest first.
+
+    They last ~60 days and the dashboard accepts them as a session cookie.
+    Read-only: the CLI owns the refresh.
+    """
+    found: list[tuple[float, str]] = []
+    for home in machine_homes():
+        roaming = home / "AppData" / "Roaming" / "Cursor"
+        for path, reader in (
+            (home / ".config" / "cursor" / "auth.json", read_json),
+            (roaming / "auth.json", read_json),
+            (roaming / "auth.dpapi", cursor_read_protected),
+        ):
+            try:
+                token = str(reader(path).get("accessToken") or "")
+                claims = jwt_claims(token)
+                if cursor_user(token) and ("exp" not in claims or float(claims["exp"]) > time.time()):
+                    found.append((float(claims.get("time") or 0), token))
+            except Exception:
+                continue
+    return [token for _, token in sorted(found, reverse=True)]
+
+
+def cursor_summary() -> tuple[str, dict[str, Any]]:
+    """(accepted session cookie, usage summary)."""
+    for access_token in cursor_cli_sessions():
+        token = f"{cursor_user(access_token)}%3A%3A{access_token}"
+        try:
+            return token, request_json(
+                "https://cursor.com/api/usage-summary",
+                headers={"Cookie": f"WorkosCursorSessionToken={token}", "User-Agent": APP},
+            )
+        except RuntimeError as exc:
+            if not str(exc).startswith("HTTP 401"):
+                raise
+    raise RuntimeError("no valid Cursor CLI session; run: cursor-agent login")
+
+
 def collect_cursor() -> Provider:
     if not CURSOR_CONFIG.exists():
-        return Provider("Cursor", "Business", "Team", error="set it up with: ai-usage cursor-cookie or cursor-admin")
+        return Provider("Cursor", "Business", "Team", error="set it up with: ai-usage cursor-cli or cursor-admin")
     try:
         config = read_json(CURSOR_CONFIG)
-        if config["method"] == "dashboard_cookie":
-            token = config["session_cookie"]
+        # Anything else includes configs left by the retired `dashboard_cookie`.
+        if config.get("method") != "admin_key":
+            token, data = cursor_summary()
             cookie_headers = {"Cookie": f"WorkosCursorSessionToken={token}", "User-Agent": APP}
-            data = request_json("https://cursor.com/api/usage-summary", headers=cookie_headers)
             email = ""
             try:
                 email = str(request_json("https://cursor.com/api/auth/me", headers=cookie_headers).get("email") or "")
@@ -993,24 +976,6 @@ def collect_cursor() -> Provider:
                     data.get("billingCycleEnd"),
                 )
             )
-            # Pace gauge over the cycle-aligned week. Best effort: the events
-            # endpoint is undocumented, so a failure just drops the meter and
-            # leaves the monthly bar alone.
-            try:
-                cycle_start = cursor_epoch(data.get("billingCycleStart"))
-                cycle_end = cursor_epoch(data.get("billingCycleEnd"))
-                if cycle_start is not None and cycle_end is not None:
-                    week = cursor_weekly_meter(
-                        cycle_start,
-                        cycle_end,
-                        time.time(),
-                        total,
-                        cursor_events(token, cycle_start, cycle_end),
-                    )
-                    if week is not None:
-                        result.meters.append(week)
-            except Exception:
-                pass
             if used - included > 0:
                 result.details.append(f"Extra usage: {cursor_money(used - included)}")
             auto_percent = plan.get("autoPercentUsed")
@@ -2464,21 +2429,11 @@ def tui(screen: Any, interval: int, thresholds: list[int]) -> None:
             return
 
 
-def cursor_cookie() -> None:
-    value = getpass.getpass("WorkosCursorSessionToken (hidden input): ").strip()
-    value = value.removeprefix("WorkosCursorSessionToken=")
-    if not value:
-        raise RuntimeError("empty cookie")
-    # Pasting into a hidden prompt fails silently on some consoles (the value
-    # arrives truncated). Without this check the error would only surface later,
-    # as an opaque HTTP 400 during collection.
-    if len(value) < 100 or not ("%3A%3A" in value or "::" in value):
-        raise RuntimeError(
-            "the cookie does not look like a complete WorkosCursorSessionToken "
-            f"(got {len(value)} characters); check whether the paste worked"
-        )
-    write_private_json(CURSOR_CONFIG, {"method": "dashboard_cookie", "session_cookie": value})
-    print(f"Cursor session saved to {CURSOR_CONFIG}")
+def cursor_cli() -> None:
+    if not cursor_cli_sessions():
+        raise RuntimeError("no Cursor CLI session found; run: cursor-agent login")
+    write_private_json(CURSOR_CONFIG, {"method": "cli_session"})
+    print("Cursor will use the local cursor-agent session")
 
 
 def cursor_admin(email: str) -> None:
@@ -2525,7 +2480,7 @@ def parser() -> argparse.ArgumentParser:
     codex_add_cmd.add_argument("--source", type=Path, default=None)
     sub.add_parser("codex-login", help="authenticate a Codex account without changing the default session").add_argument("name")
     sub.add_parser("codex-list", help="list Codex profiles")
-    sub.add_parser("cursor-cookie", help="register the Cursor dashboard cookie")
+    sub.add_parser("cursor-cli", help="use the local cursor-agent login")
     admin = sub.add_parser("cursor-admin", help="register a Cursor Admin API Key")
     admin.add_argument("--email", required=True)
     sub.add_parser("doctor", help="check the configuration")
@@ -2559,8 +2514,8 @@ def main() -> int:
             for path in codex_profile_dirs():
                 email = codex_email_from(path)
                 print(f"{path.name}\t{email}" if email else path.name)
-        elif command == "cursor-cookie":
-            cursor_cookie()
+        elif command == "cursor-cli":
+            cursor_cli()
         elif command == "cursor-admin":
             cursor_admin(args.email)
         elif command == "doctor":

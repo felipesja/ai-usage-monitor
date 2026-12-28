@@ -562,7 +562,7 @@ async function renderAccounts() {
   antigravity.appendChild(acctRow(acctSpan("who", "Claude/GPT limits"), toggle3p));
   root.appendChild(antigravity);
 
-  // Cursor: no local credential to detect; manual key/cookie entry.
+  // Cursor: the CLI session, or a manual admin key.
   const cursor = document.createElement("div");
   cursor.className = "acct-section";
   cursor.appendChild(acctSpan("acct-title provider-name Cursor", "Cursor"));
@@ -574,11 +574,15 @@ async function renderAccounts() {
     form.className = "acct-form";
     const method = document.createElement("select");
     method.className = "acct-select";
-    method.append(new Option("Admin API key", "admin_key"), new Option("Dashboard cookie", "dashboard_cookie"));
-    if (["admin_key", "dashboard_cookie"].includes(cursorConfig.method)) method.value = cursorConfig.method;
+    method.append(
+      new Option("Cursor CLI session", "cli_session"),
+      new Option("Admin API key", "admin_key"),
+    );
+    if (["cli_session", "admin_key"].includes(cursorConfig.method)) method.value = cursorConfig.method;
     const secret = document.createElement("input");
     secret.type = "password";
     secret.className = "acct-input";
+    secret.placeholder = "key_…";
     const email = document.createElement("input");
     email.type = "text";
     email.className = "acct-input";
@@ -586,10 +590,12 @@ async function renderAccounts() {
     email.value = cursorConfig.email || "";
     const emailLabel = document.createElement("label");
     emailLabel.append("email", email);
+    const secretLabel = document.createElement("label");
+    secretLabel.append("secret", secret);
     const syncMethod = () => {
       const admin = method.value === "admin_key";
-      secret.placeholder = admin ? "key_…" : "WorkosCursorSessionToken";
       emailLabel.style.display = admin ? "" : "none";
+      secretLabel.style.display = admin ? "" : "none";
     };
     method.addEventListener("change", syncMethod);
     syncMethod();
@@ -620,8 +626,6 @@ async function renderAccounts() {
     }
     const methodLabel = document.createElement("label");
     methodLabel.append("method", method);
-    const secretLabel = document.createElement("label");
-    secretLabel.append("secret", secret);
     form.append(methodLabel, secretLabel, emailLabel, actions);
     cursor.appendChild(form);
     secret.focus();
