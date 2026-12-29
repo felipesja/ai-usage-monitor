@@ -273,16 +273,24 @@ pub fn add_claude(id: &str) -> Result<Registered, String> {
     };
 
     // One profile per account: an existing profile with the same email wins —
-    // its refresh-token lineage keeps working; the staged copy is dropped.
+    // its refresh-token lineage keeps working; the staged copy is dropped. When
+    // that profile's login no longer works, the staged credential replaces it.
     for dir in profiles() {
-        if let Ok((existing, _)) = claude::identify(&dir.join(".credentials.json")) {
-            if existing.eq_ignore_ascii_case(&email) {
-                let _ = fs::remove_dir_all(&staging);
-                let profile =
-                    dir.file_name().and_then(|n| n.to_str()).unwrap_or("?").to_string();
-                return Ok(Registered { profile, email, plan, already: true });
-            }
+        let path = dir.join(".credentials.json");
+        let identity = claude::identify(&path);
+        let same = match &identity {
+            Ok((existing, _)) => existing.eq_ignore_ascii_case(&email),
+            Err(_) => read_json(&path).is_ok_and(|stored| claude::same_account(&stored, &data)),
+        };
+        if !same {
+            continue;
         }
+        if identity.is_err() {
+            fs::rename(&staged, &path).map_err(|err| err.to_string())?;
+        }
+        let _ = fs::remove_dir_all(&staging);
+        let profile = dir.file_name().and_then(|n| n.to_str()).unwrap_or("?").to_string();
+        return Ok(Registered { profile, email, plan, already: true });
     }
 
     let name = profile_name(&claude_dir(), &email);

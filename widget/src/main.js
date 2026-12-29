@@ -366,7 +366,7 @@ async function renderAccounts() {
         const result = JSON.parse(await invoke("add_claude_account", { source: candidate.id }));
         setAccountsMsg(
           result.already
-            ? `${result.email} is already registered as '${result.profile}'`
+            ? `${result.email} is registered as '${result.profile}' · login up to date`
             : `added ${result.email} (${result.plan}) as '${result.profile}'`,
           "ok",
         );

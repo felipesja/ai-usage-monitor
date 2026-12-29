@@ -507,24 +507,72 @@ def codex_login(name: str) -> None:
         register_codex(name, temp_dir)
 
 
+# A login has a fixed lifetime: refreshing renews the access token, not the
+# session, so sooner or later only a new sign-in helps.
+CLAUDE_LOGIN_EXPIRED = "login expired: open Claude Code and sign in if asked"
+
+
+def borrow_claude_cli_session(stored: dict[str, Any]) -> dict[str, Any] | None:
+    """The CLI's own session for the same account, for when the stored login can
+    no longer be refreshed.
+
+    Read-only: its access token is used as is and never refreshed or stored,
+    since rotating the token could sign the CLI out. Quotas are per
+    organization, so a session in a different one does not qualify.
+    """
+    wanted = stored.get("claudeAiOauth") or {}
+    if not wanted.get("accountUuid"):
+        return None
+    best: dict[str, Any] | None = None
+    best_expiry = time.time() * 1000
+    for home in machine_homes():
+        try:
+            paths = list(home.glob(".claude*/.credentials.json"))
+        except OSError:
+            continue
+        for path in paths:
+            try:
+                data = read_json(path)
+                oauth = data.get("claudeAiOauth") or {}
+                expires_at = float(oauth.get("expiresAt") or 0)
+            except Exception:
+                continue
+            if (
+                oauth.get("accessToken")
+                and oauth.get("accountUuid") == wanted["accountUuid"]
+                and oauth.get("organizationUuid") == wanted.get("organizationUuid")
+                and expires_at > best_expiry
+            ):
+                best, best_expiry = data, expires_at
+    return best
+
+
 def refresh_claude(path: Path, data: dict[str, Any]) -> dict[str, Any]:
     oauth = data["claudeAiOauth"]
     expires_at = float(oauth.get("expiresAt") or 0)
     if expires_at > time.time() * 1000 + 120_000:
         return data
+    refresh_expires_at = float(oauth.get("refreshTokenExpiresAt") or 0)
+    if 0 < refresh_expires_at <= time.time() * 1000:
+        raise RuntimeError(CLAUDE_LOGIN_EXPIRED)
     scopes = oauth.get("scopes") or []
-    response = request_json(
-        CLAUDE_TOKEN_URL,
-        method="POST",
-        headers={"User-Agent": "claude-code/2"},
-        body={
-            "grant_type": "refresh_token",
-            "refresh_token": oauth["refreshToken"],
-            "client_id": CLAUDE_CLIENT_ID,
-            "scope": " ".join(scopes),
-        },
-        timeout=30,
-    )
+    try:
+        response = request_json(
+            CLAUDE_TOKEN_URL,
+            method="POST",
+            headers={"User-Agent": "claude-code/2"},
+            body={
+                "grant_type": "refresh_token",
+                "refresh_token": oauth["refreshToken"],
+                "client_id": CLAUDE_CLIENT_ID,
+                "scope": " ".join(scopes),
+            },
+            timeout=30,
+        )
+    except RuntimeError as exc:
+        if str(exc).startswith(("HTTP 400", "HTTP 401")):
+            raise RuntimeError(CLAUDE_LOGIN_EXPIRED) from None
+        raise
     oauth["accessToken"] = response["access_token"]
     oauth["refreshToken"] = response.get("refresh_token", oauth["refreshToken"])
     oauth["expiresAt"] = int(time.time() * 1000 + int(response.get("expires_in", 28_800)) * 1000)
@@ -542,7 +590,14 @@ def collect_claude(profile_dir: Path) -> Provider:
     name = profile_dir.name
     try:
         path = profile_dir / ".credentials.json"
-        data = refresh_claude(path, read_json(path))
+        data = read_json(path)
+        try:
+            data = refresh_claude(path, data)
+        except Exception:
+            borrowed = borrow_claude_cli_session(data)
+            if borrowed is None:
+                raise
+            data = borrowed
         oauth = data["claudeAiOauth"]
         auth_headers = {
             "Authorization": f"Bearer {oauth['accessToken']}",

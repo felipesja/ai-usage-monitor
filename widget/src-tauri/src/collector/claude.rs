@@ -2,6 +2,7 @@
 //! `~/.config/ai-usage-monitor/claude/<name>/.credentials.json`, refreshing the
 //! OAuth token when needed. Port of `collect_claude`/`refresh_claude`.
 
+use std::fs;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -13,6 +14,9 @@ use super::{Meter, Provider};
 const USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
 const PROFILE_URL: &str = "https://api.anthropic.com/api/oauth/profile";
 const TOKEN_URL: &str = "https://platform.claude.com/v1/oauth/token";
+/// A login has a fixed lifetime: refreshing renews the access token, not the
+/// session, so sooner or later only a new sign-in helps.
+const LOGIN_EXPIRED: &str = "login expired: open Claude Code and sign in if asked";
 const CLIENT_ID: &str = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
 
 fn now_ms() -> f64 {
@@ -41,7 +45,9 @@ fn profile_name(profile_dir: &Path) -> String {
 fn run(profile_dir: &Path, name: &str) -> Result<Provider, String> {
     let path = profile_dir.join(".credentials.json");
     let mut data = read_json(&path)?;
-    refresh(&path, &mut data)?;
+    if let Err(err) = refresh(&path, &mut data) {
+        data = borrow_cli_session(&data).ok_or(err)?;
+    }
 
     let oauth = data
         .get("claudeAiOauth")
@@ -133,6 +139,45 @@ fn money(minor: f64, currency: &str, places: usize) -> String {
     format!("{symbol}{value:.places$}")
 }
 
+fn oauth_str<'a>(data: &'a Value, key: &str) -> Option<&'a str> {
+    data.get("claudeAiOauth")?.get(key)?.as_str().filter(|value| !value.is_empty())
+}
+
+/// Whether two credentials belong to the same account, compared offline.
+/// Credentials without an `accountUuid` never match.
+pub(crate) fn same_account(a: &Value, b: &Value) -> bool {
+    let uuid = oauth_str(a, "accountUuid");
+    uuid.is_some() && uuid == oauth_str(b, "accountUuid")
+}
+
+/// The CLI's own session for the same account, for when the stored login can no
+/// longer be refreshed. Read-only: its access token is used as is and never
+/// refreshed or stored, since rotating the token could sign the CLI out.
+fn borrow_cli_session(stored: &Value) -> Option<Value> {
+    let mut sessions = Vec::new();
+    for home in super::machine_homes() {
+        let Ok(entries) = fs::read_dir(&home) else { continue };
+        for entry in entries.flatten() {
+            if entry.file_name().to_string_lossy().starts_with(".claude") {
+                sessions.extend(read_json(&entry.path().join(".credentials.json")));
+            }
+        }
+    }
+    pick_session(stored, sessions, now_ms())
+}
+
+/// The longest-lived unexpired session of the stored account. Quotas are per
+/// organization, so a session in a different one does not qualify.
+fn pick_session(stored: &Value, sessions: Vec<Value>, now: f64) -> Option<Value> {
+    let expires_at = |data: &Value| data["claudeAiOauth"]["expiresAt"].as_f64().unwrap_or(0.0);
+    let org = oauth_str(stored, "organizationUuid");
+    sessions
+        .into_iter()
+        .filter(|data| same_account(stored, data) && oauth_str(data, "organizationUuid") == org)
+        .filter(|data| oauth_str(data, "accessToken").is_some() && expires_at(data) > now)
+        .max_by(|a, b| expires_at(a).total_cmp(&expires_at(b)))
+}
+
 /// Refresh-if-needed plus account identity (email, plan) for the credential at
 /// `path`, without collecting usage. Used by the accounts UI registration.
 pub(crate) fn identify(path: &Path) -> Result<(String, String), String> {
@@ -167,6 +212,13 @@ fn refresh(path: &Path, data: &mut Value) -> Result<(), String> {
         if expires_at > now_ms() + 120_000.0 {
             return Ok(());
         }
+        if oauth
+            .get("refreshTokenExpiresAt")
+            .and_then(Value::as_f64)
+            .is_some_and(|expires| expires > 0.0 && expires <= now_ms())
+        {
+            return Err(LOGIN_EXPIRED.into());
+        }
         let refresh_token = oauth
             .get("refreshToken")
             .and_then(Value::as_str)
@@ -187,7 +239,7 @@ fn refresh(path: &Path, data: &mut Value) -> Result<(), String> {
     };
 
     let client = super::http_client()?;
-    let response: Value = client
+    let response = client
         .post(TOKEN_URL)
         .header("User-Agent", "claude-code/2")
         .header("Accept", "application/json")
@@ -198,7 +250,11 @@ fn refresh(path: &Path, data: &mut Value) -> Result<(), String> {
             "scope": scopes,
         }))
         .send()
-        .map_err(|err| err.to_string())?
+        .map_err(|err| err.to_string())?;
+    if matches!(response.status().as_u16(), 400 | 401) {
+        return Err(LOGIN_EXPIRED.into());
+    }
+    let response: Value = response
         .error_for_status()
         .map_err(|err| err.to_string())?
         .json()
@@ -253,4 +309,42 @@ fn title_case(value: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session(account: &str, org: &str, token: &str, expires_at: f64) -> Value {
+        json!({"claudeAiOauth": {
+            "accountUuid": account,
+            "organizationUuid": org,
+            "accessToken": token,
+            "expiresAt": expires_at,
+        }})
+    }
+
+    #[test]
+    fn borrows_the_longest_lived_session_of_the_same_account_and_org() {
+        let stored = session("a", "o", "old", 1.0);
+        let picked = pick_session(
+            &stored,
+            vec![
+                session("a", "o", "short", 200.0),
+                session("a", "o", "long", 300.0),
+                session("b", "o", "other-account", 900.0),
+                session("a", "p", "other-org", 900.0),
+            ],
+            100.0,
+        );
+        assert_eq!(picked.as_ref().and_then(|s| oauth_str(s, "accessToken")), Some("long"));
+    }
+
+    #[test]
+    fn never_borrows_expired_or_unidentified_sessions() {
+        let stored = session("a", "o", "old", 1.0);
+        assert!(pick_session(&stored, vec![session("a", "o", "x", 50.0)], 100.0).is_none());
+        let unknown = session("", "o", "old", 1.0);
+        assert!(pick_session(&unknown, vec![session("", "o", "x", 200.0)], 100.0).is_none());
+    }
 }
